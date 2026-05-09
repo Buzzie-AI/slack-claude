@@ -1,0 +1,10 @@
+# Mostly redundant — package.json "files" already restricts publish to dist/, README, LICENSE.
+# Kept as belt-and-braces in case "files" is accidentally removed.
+src/
+node_modules/
+tsconfig.json
+.gitignore
+.env
+.env.*
+*.log
+.DS_Store

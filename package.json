@@ -1,0 +1,58 @@
+{
+  "name": "@buzzie-ai/slack-claude",
+  "version": "0.5.0",
+  "description": "Slack bot that bridges a Slack workspace to Claude Code via Socket Mode and @buzzie-ai/claude-inject. Receives Slack messages, forwards them to a persistent Claude Code session per thread, and posts replies back.",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "slack-claude": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prestart": "npm run build",
+    "start": "node dist/cli.js",
+    "dev": "tsx src/cli.ts",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "claude",
+    "claude-code",
+    "anthropic",
+    "slack",
+    "slack-bot",
+    "bolt",
+    "socket-mode",
+    "agent",
+    "automation"
+  ],
+  "author": "Buzzie AI (https://github.com/Buzzie-AI)",
+  "license": "MIT",
+  "homepage": "https://github.com/Buzzie-AI/slack-claude#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Buzzie-AI/slack-claude.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Buzzie-AI/slack-claude/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@buzzie-ai/claude-inject": "^0.1.0",
+    "@slack/bolt": "^4.7.2"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.4.0"
+  }
+}
