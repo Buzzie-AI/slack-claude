@@ -77,8 +77,18 @@ Optional:
                              to messages in that thread without re-mention.
                              Default OFF — channels require explicit @-mention
                              every time. DMs always reply regardless of this.
+  --no-session-persistence   Disable on-disk session persistence. The bot keeps
+                             thread→session mappings in memory only, so a restart
+                             forgets every conversation. Default OFF (sessions
+                             persist and resume across restarts).
   -h, --help                 Show this help
   -v, --version              Show version
+
+Session persistence (env):
+  BUZZIE_HOME                Directory for the session store (default: ~/.buzzie).
+                             Sessions are written to <BUZZIE_HOME>/sessions.json.
+  BUZZIE_SESSION_TTL_DAYS    Drop persisted sessions older than this many days on
+                             startup (default: 30).
 
 Slack app setup (one-time):
   1. Create a Slack app at https://api.slack.com/apps
@@ -106,6 +116,7 @@ interface CliArgs {
   tools?: string;
   logLevel?: string;
   followThreads?: boolean;
+  disableSessionPersistence?: boolean;
 }
 
 function parseArgs(argv: string[]): CliArgs | { help: true } | { version: true } {
@@ -156,6 +167,9 @@ function parseArgs(argv: string[]): CliArgs | { help: true } | { version: true }
         break;
       case '--follow-threads':
         out.followThreads = true;
+        break;
+      case '--no-session-persistence':
+        out.disableSessionPersistence = true;
         break;
       default:
         console.error(`Unknown option: ${a}`);
@@ -223,6 +237,7 @@ async function main(): Promise<void> {
     claudeOptions: claudeOptions as any,
     logLevel: resolveLogLevel(parsed.logLevel),
     followThreads: parsed.followThreads ?? false,
+    disableSessionPersistence: parsed.disableSessionPersistence ?? false,
   });
 
   const shutdown = async (signal: string): Promise<void> => {

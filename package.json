@@ -17,6 +17,7 @@
     "prestart": "npm run build",
     "start": "node dist/cli.js",
     "dev": "tsx src/cli.ts",
+    "test": "node --import tsx --test src/*.test.ts",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
