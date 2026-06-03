@@ -2,9 +2,18 @@ import { App, LogLevel as BoltLogLevel, types as slackTypes } from '@slack/bolt'
 import type { WebClient } from '@slack/web-api';
 import { ClaudeSession, type ClaudeSessionOptions } from '@buzzie-ai/claude-inject';
 import { Logger, type LogLevel, preview, fmtDuration } from './logger';
+import { SessionStore, type StoredSession } from './session-store';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+
+/** Factory for spawning Claude sessions. Overridable so tests can inject fakes. */
+export type SessionFactory = (opts: ClaudeSessionOptions) => ClaudeSession;
+
+/** Best-effort error message for logging. */
+function msgOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 type GenericMessageEvent = slackTypes.GenericMessageEvent;
 
@@ -40,6 +49,22 @@ export interface SlackClaudeBotOptions {
    * DMs always reply regardless; this option only affects channel threads.
    */
   followThreads?: boolean;
+  /**
+   * If true, disable on-disk session persistence entirely and keep the legacy
+   * in-memory-only behavior. Process restarts will forget every thread. Useful
+   * for ephemeral runs and CI. Default `false` — sessions persist to disk.
+   */
+  disableSessionPersistence?: boolean;
+  /**
+   * Override the `${BUZZIE_HOME:-~/.buzzie}` directory where `sessions.json`
+   * lives. Mostly an injection point for tests.
+   */
+  sessionStoreDir?: string;
+  /**
+   * Override the Claude session factory. Defaults to `new ClaudeSession(opts)`.
+   * Tests inject fakes through this so they never spawn a real `claude`.
+   */
+  sessionFactory?: SessionFactory;
 }
 
 /**
@@ -63,9 +88,22 @@ const DEFAULT_SYSTEM_PROMPT: string | undefined = undefined;
  * and kept alive across follow-up messages so context is preserved.
  */
 export class SlackClaudeBot {
-  private readonly app: App;
+  /**
+   * The Bolt app. Created lazily in `start()` rather than the constructor:
+   * constructing it with `socketMode: true` immediately opens a websocket and
+   * authenticates, which we don't want until the caller actually starts the bot
+   * (and which lets tests drive `handleIncoming` without a live connection).
+   */
+  private app: App | null = null;
   private readonly opts: SlackClaudeBotOptions;
+  /** Live Claude subprocesses, keyed by thread key. Lost on restart. */
   private readonly sessions = new Map<string, ClaudeSession>();
+  /** Durable thread → session-id store. `null` when persistence is disabled. */
+  private readonly store: SessionStore | null;
+  /** How we spawn Claude sessions. Overridable for tests. */
+  private readonly sessionFactory: SessionFactory;
+  /** Resolved working directory passed to every Claude session. */
+  private readonly cwd: string;
   private readonly log: Logger;
   /** Our bot's user account ID (e.g. U0B28GW…). `auth.test` -> `user_id`. */
   private botUserId: string | null = null;
@@ -78,31 +116,48 @@ export class SlackClaudeBot {
     if (!opts.botToken) throw new Error('SlackClaudeBot: botToken is required (xoxb-...)');
     this.opts = opts;
     this.log = new Logger(opts.logLevel ?? 'info');
+    this.sessionFactory = opts.sessionFactory ?? ((o) => new ClaudeSession(o));
 
-    this.app = new App({
-      token: opts.botToken,
-      appToken: opts.appToken,
-      socketMode: true,
-      // Bolt's INFO is chatty (every event ack, every reconnect). Keep it WARN
-      // unless the user asked for debug.
-      logLevel: opts.logLevel === 'debug' ? BoltLogLevel.DEBUG : BoltLogLevel.WARN,
-    });
+    // Resolve the Claude cwd once. Reused for spawning sessions, the resume
+    // cwd guard, and the `cwd` we persist alongside each session id.
+    const co = opts.claudeOptions ?? {};
+    this.cwd = path.resolve(opts.cwd ?? co.cwd ?? process.cwd());
 
-    this.registerHandlers();
+    // Stand up the durable store and load it now so resume metadata is ready
+    // before the first event arrives. Disabled → stay purely in-memory.
+    if (opts.disableSessionPersistence) {
+      this.store = null;
+    } else {
+      this.store = new SessionStore({ dir: opts.sessionStoreDir, logger: this.log });
+      this.store.load();
+    }
+
   }
 
   /** Connect to Slack and start receiving events. Resolves once the socket is up. */
   async start(): Promise<void> {
     if (this.started) return;
     this.logClaudeEnvironment();
+
+    this.app = new App({
+      token: this.opts.botToken,
+      appToken: this.opts.appToken,
+      socketMode: true,
+      // Bolt's INFO is chatty (every event ack, every reconnect). Keep it WARN
+      // unless the user asked for debug.
+      logLevel: this.opts.logLevel === 'debug' ? BoltLogLevel.DEBUG : BoltLogLevel.WARN,
+    });
+    const app = this.app;
+    this.registerHandlers(app);
+
     this.log.event('starting Bolt Socket Mode connection…');
-    await this.app.start();
+    await app.start();
 
     // Resolve the bot's identifiers so we can strip self-mentions and ignore
     // our own posts. We need both: the user_id is what shows up on regular
     // messages we post, the bot_id is what shows up on `bot_message`-subtype
     // posts and lets us match self even if Slack omits the user field.
-    const auth = await this.app.client.auth.test({ token: this.opts.botToken });
+    const auth = await app.client.auth.test({ token: this.opts.botToken });
     this.botUserId = (auth.user_id as string | undefined) ?? null;
     this.ourBotId = (auth.bot_id as string | undefined) ?? null;
 
@@ -120,7 +175,7 @@ export class SlackClaudeBot {
     );
     this.sessions.clear();
     await Promise.all(closing);
-    if (this.started) {
+    if (this.started && this.app) {
       await this.app.stop();
       this.started = false;
     }
@@ -131,9 +186,9 @@ export class SlackClaudeBot {
   // internals
   // ─────────────────────────────────────────────────────────────────────────
 
-  private registerHandlers(): void {
+  private registerHandlers(app: App): void {
     // Direct @-mentions in channels the bot is invited to.
-    this.app.event('app_mention', async ({ event, client }) => {
+    app.event('app_mention', async ({ event, client }) => {
       try {
         // Self-filter only: never respond to our own posts. Other bots are
         // treated as first-class participants — they can mention us and we'll
@@ -160,7 +215,7 @@ export class SlackClaudeBot {
 
     // Every message event: DMs, threads, channels.
     // We filter inside the handler to decide whether to actually respond.
-    this.app.message(async ({ message, client }) => {
+    app.message(async ({ message, client }) => {
       try {
         // Allow regular user messages and `bot_message`-subtype posts (legacy
         // webhook bots, app-installed integrations). Skip system events like
@@ -185,8 +240,14 @@ export class SlackClaudeBot {
         }
 
         const isDm = m.channel_type === 'im';
+        // A thread is "known" if we have a live session for it OR a persisted
+        // one from before a restart — that's what lets --follow-threads survive
+        // a restart without needing a fresh @-mention.
+        const threadKey =
+          m.thread_ts !== undefined ? this.threadKey(m.channel, m.thread_ts, false) : null;
         const inExistingThread =
-          m.thread_ts !== undefined && this.sessions.has(this.threadKey(m.channel, m.thread_ts, false));
+          threadKey !== null &&
+          (this.sessions.has(threadKey) || (this.store?.has(threadKey) ?? false));
         const mentionsBot =
           this.botUserId !== null && (m.text ?? '').includes(`<@${this.botUserId}>`);
 
@@ -224,7 +285,7 @@ export class SlackClaudeBot {
       }
     });
 
-    this.app.error(async (err) => {
+    app.error(async (err) => {
       this.log.error('Bolt error', err);
     });
   }
@@ -351,42 +412,91 @@ export class SlackClaudeBot {
       this.log.debug(`reaction +eyes failed (continuing): ${err instanceof Error ? err.message : err}`);
     }
 
-    let session = this.sessions.get(sessionKey);
-    let isNewSession = false;
-    if (!session) {
-      session = this.createSession(sessionKey);
+    // Post an error back to Slack and flip the 👀 to ❌. Shared by every
+    // failure path below.
+    const fail = async (logMsg: string, err: unknown): Promise<void> => {
+      this.log.error(logMsg, err);
+      await this.postError(client, channel, replyThreadTs, err);
+      if (reactionAdded) await this.swapReaction(client, channel, ts, 'eyes', 'x');
+    };
+
+    const startedAt = Date.now();
+    let reply: string;
+
+    const live = this.sessions.get(sessionKey);
+    if (live) {
+      // Warm path: an in-process session already exists for this thread.
+      this.log.debug(`reusing session [${sessionKey}]`);
+      try {
+        reply = await live.send(cleaned);
+      } catch (err) {
+        await fail(`Claude send() failed [${sessionKey}]`, err);
+        return;
+      }
+      this.recordTurn(sessionKey, live, false, false);
+    } else {
+      // Cold path: nothing live for this key. Resume from disk if we have an
+      // entry for it; otherwise spawn a fresh session.
+      const built = this.buildSession(sessionKey);
+      let session = built.session;
+      let resuming = built.resumeId !== null;
       this.sessions.set(sessionKey, session);
-      isNewSession = true;
-      this.log.event(`session created [${sessionKey}] (active: ${this.sessions.size})`);
+
+      // start() — a bad --resume can make claude exit during startup.
       try {
         await session.start();
       } catch (err) {
         this.sessions.delete(sessionKey);
-        this.log.error(`failed to start Claude session [${sessionKey}]`, err);
-        await this.postError(client, channel, replyThreadTs, err);
-        if (reactionAdded) await this.swapReaction(client, channel, ts, 'eyes', 'x');
-        return;
+        await session.close().catch(() => {});
+        if (resuming) {
+          this.log.warn(`session resume failed for ${sessionKey}, starting fresh: ${msgOf(err)}`);
+          session = this.createSession(sessionKey);
+          resuming = false;
+          this.sessions.set(sessionKey, session);
+          try {
+            await session.start();
+          } catch (err2) {
+            this.sessions.delete(sessionKey);
+            await session.close().catch(() => {});
+            await fail(`failed to start Claude session [${sessionKey}]`, err2);
+            return;
+          }
+        } else {
+          await fail(`failed to start Claude session [${sessionKey}]`, err);
+          return;
+        }
       }
-    } else {
-      this.log.debug(`reusing session [${sessionKey}]`);
-    }
 
-    const startedAt = Date.now();
-    let reply: string;
-    try {
-      reply = await session.send(cleaned);
-    } catch (err) {
-      // If the very first send fails, the subprocess is likely dead — drop the session
-      // so the next message gets a fresh one.
-      if (isNewSession) {
+      // send() — most resume failures ("session not found") surface here, not
+      // at start(). Fall through to a fresh session and retry once so the user
+      // still gets a reply.
+      try {
+        reply = await session.send(cleaned);
+      } catch (err) {
         this.sessions.delete(sessionKey);
         await session.close().catch(() => {});
-        this.log.event(`session [${sessionKey}] dropped after first-send failure`);
+        if (resuming) {
+          this.log.warn(`session resume failed for ${sessionKey}, starting fresh: ${msgOf(err)}`);
+          session = this.createSession(sessionKey);
+          resuming = false;
+          this.sessions.set(sessionKey, session);
+          try {
+            await session.start();
+            reply = await session.send(cleaned);
+          } catch (err2) {
+            this.sessions.delete(sessionKey);
+            await session.close().catch(() => {});
+            await fail(`Claude send() failed [${sessionKey}]`, err2);
+            return;
+          }
+        } else {
+          // Fresh session's first send failed — the subprocess is likely dead.
+          this.log.event(`session [${sessionKey}] dropped after first-send failure`);
+          await fail(`Claude send() failed [${sessionKey}]`, err);
+          return;
+        }
       }
-      this.log.error(`Claude send() failed [${sessionKey}]`, err);
-      await this.postError(client, channel, replyThreadTs, err);
-      if (reactionAdded) await this.swapReaction(client, channel, ts, 'eyes', 'x');
-      return;
+      this.recordTurn(sessionKey, session, true, resuming);
     }
 
     const elapsed = Date.now() - startedAt;
@@ -418,7 +528,78 @@ export class SlackClaudeBot {
     }
   }
 
-  private createSession(sessionKey: string): ClaudeSession {
+  /**
+   * Decide how to bring up a session for a cold thread key: resume the
+   * persisted session when we have one for the current cwd, otherwise spawn a
+   * fresh one. The cwd guard refuses to resume a session created under a
+   * different working directory — those file paths and context wouldn't line up.
+   */
+  private buildSession(sessionKey: string): {
+    session: ClaudeSession;
+    resumeId: string | null;
+  } {
+    const stored = this.store?.get(sessionKey);
+    if (stored) {
+      if (stored.cwd !== this.cwd) {
+        this.log.warn(
+          `cwd changed for ${sessionKey} (was ${stored.cwd} now ${this.cwd}), starting fresh`,
+        );
+        return { session: this.createSession(sessionKey), resumeId: null };
+      }
+      return {
+        session: this.createSession(sessionKey, stored.claudeSessionId),
+        resumeId: stored.claudeSessionId,
+      };
+    }
+    return { session: this.createSession(sessionKey), resumeId: null };
+  }
+
+  /**
+   * Persist the outcome of a successful turn. Captures the current Claude
+   * session id (re-read every turn so it self-heals if claude forks the id on
+   * resume), bumps `lastActivityAt`/`messageCount`, and flushes immediately —
+   * process kills are the whole reason this store exists.
+   *
+   * `firstTurn` is true on the first turn of a cold session (drives the
+   * created/resumed log line). `wasResume` reflects the *final* state: false if
+   * a resume attempt fell back to a fresh session.
+   */
+  private recordTurn(
+    sessionKey: string,
+    session: ClaudeSession,
+    firstTurn: boolean,
+    wasResume: boolean,
+  ): void {
+    if (!this.store) return;
+    const id = session.sessionId;
+    if (!id) {
+      this.log.debug(`no claude session id captured for ${sessionKey}; not persisting this turn`);
+      return;
+    }
+    // A turn "continues" prior history on warm reuse or a successful resume.
+    const continued = !firstTurn || wasResume;
+    const base = continued ? this.store.get(sessionKey) : undefined;
+    const now = Date.now();
+    const entry: StoredSession = {
+      claudeSessionId: id,
+      cwd: this.cwd,
+      createdAt: base?.createdAt ?? now,
+      lastActivityAt: now,
+      messageCount: (base?.messageCount ?? 0) + 1,
+    };
+    this.store.put(sessionKey, entry);
+    if (firstTurn) {
+      if (wasResume) {
+        this.log.info(
+          `session resumed ${sessionKey} (id=${id.slice(0, 8)}, msgs=${entry.messageCount})`,
+        );
+      } else {
+        this.log.info(`session created ${sessionKey}`);
+      }
+    }
+  }
+
+  private createSession(sessionKey: string, resumeSessionId?: string): ClaudeSession {
     const co = this.opts.claudeOptions ?? {};
     // Build options carefully: only include `systemPrompt` if explicitly set.
     // Passing `undefined` would still cause the spread below to override
@@ -427,15 +608,22 @@ export class SlackClaudeBot {
     // system prompt remain in effect.
     const sessionOptions: ClaudeSessionOptions = {
       ...co,
-      cwd: this.opts.cwd ?? co.cwd ?? process.cwd(),
+      cwd: this.cwd,
     };
-    const sp = this.opts.systemPrompt ?? co.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
-    if (sp !== undefined) {
-      sessionOptions.systemPrompt = sp;
-    } else {
+    // On resume, claude ignores --system-prompt anyway, so skip it entirely and
+    // let the prior session's context stand.
+    if (resumeSessionId !== undefined) {
+      sessionOptions.resumeSessionId = resumeSessionId;
       delete sessionOptions.systemPrompt;
+    } else {
+      const sp = this.opts.systemPrompt ?? co.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
+      if (sp !== undefined) {
+        sessionOptions.systemPrompt = sp;
+      } else {
+        delete sessionOptions.systemPrompt;
+      }
     }
-    const session = new ClaudeSession(sessionOptions);
+    const session = this.sessionFactory(sessionOptions);
 
     // Surface what Claude is doing turn-by-turn.
     session.on('tool_use', ({ name, input }) => {

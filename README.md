@@ -92,8 +92,16 @@ Options:
 | `--tools <spec>` |  |  | `""` (none), `"default"` (all), or `"Bash,Edit,Read"` |
 | `--log-level <level>` |  | `info` | `debug` \| `info` \| `warn` \| `error` \| `silent` |
 | `--follow-threads` |  | off | After a mention, keep answering follow-ups in that thread without re-mention. Off by default so multi-bot threads behave correctly. |
+| `--no-session-persistence` |  | off | Disable on-disk session persistence; keep thread→session mappings in memory only. A restart then forgets every conversation. |
 | `-h, --help` |  |  | Print help |
 | `-v, --version` |  |  | Print version |
+
+Session persistence is also tuned via environment variables:
+
+| Env | Default | Notes |
+|---|---|---|
+| `BUZZIE_HOME` | `~/.buzzie` | Directory for the session store. Sessions live in `<BUZZIE_HOME>/sessions.json` (mode `0600`). |
+| `BUZZIE_SESSION_TTL_DAYS` | `30` | On startup, persisted sessions whose last activity is older than this are pruned. |
 
 ### Programmatic
 
@@ -125,11 +133,12 @@ await bot.stop();
   - New @-mention → `<channel>:<message_ts>` (the reply opens the thread)
 - A `ClaudeSession` (from `@buzzie-ai/claude-inject`) is created on first hit and cached under that key. Follow-up messages reuse the same persistent `claude -p` subprocess, so context carries.
 - The bot adds a 👀 reaction on receipt, calls `session.send(text)`, then posts the full reply in the matching thread and removes the reaction.
+- The thread key → Claude session-id mapping is also written to `<BUZZIE_HOME>/sessions.json` after every turn. On restart, the first message in a known thread does `claude -p --resume <sessionId>` instead of starting cold, so conversations survive `pm2 restart`, crashes, and host suspends. If a resume fails (e.g. the session was garbage-collected by Claude), the bot silently falls back to a fresh session and still replies. Resumes are refused when the bot's `--cwd` differs from the one the session was created under.
 
 ## Limits & gotchas
 
 - **One in-flight turn per thread.** `ClaudeSession.send()` queues; if a user fires three messages in quick succession to the same thread, Claude answers them in order, not in parallel.
-- **Sessions live in memory.** Restarting the process resets all conversations.
+- **Sessions persist across restarts by default.** The mapping lives in `<BUZZIE_HOME>/sessions.json` and is resumed on restart. Pass `--no-session-persistence` for the old in-memory-only behavior (ephemeral runs, CI). The store holds session IDs and cwds, not message content; no cross-machine sync.
 - **Slack message size cap is 40 000 chars.** Very long Claude replies will be truncated by Slack; chunking isn't done yet.
 - **No streaming yet.** Replies post once Claude finishes the turn. (Open issue: stream-and-edit mode.)
 - **Logging.** Default level is `info`: incoming Slack messages, Claude tool calls, outbound posts, lifecycle events. Run with `--log-level debug` to also see filtered-out events, reaction state, and Bolt internals. `--log-level silent` for cron jobs.
